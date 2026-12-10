@@ -44,8 +44,15 @@ DEFAULT_AUTHOR = "self"
 KEEP_CATEGORIES = ["开屏广告", "全屏广告", "局部广告", "分段广告"]
 
 # 消毒器自身的修订号：改了过滤策略就 +1，手机端才会收到更新
-REV = 1
+REV = 2
 VERSION_STRIDE = 100
+
+# 按「包名 -> 组名集合」整组剔除：这些组不是广告（是关注/互动引导），
+# 或者上游选择器会点到导航（例如点到作者头像跳作者主页）。
+# 2026-12-10：番茄小说「全屏广告-阅读页面关注作者弹窗」在阅读页误点作者头像 → 跳作者主页。
+BLOCK_GROUPS = {
+    "com.dragon.read": {"全屏广告-阅读页面关注作者弹窗"},
+}
 
 # 出现即删（安全相关：点下去可能造成损失或放行权限）
 # 注意：不要放 root / adb / su / 更新 / 升级 / 权限 这类过于宽泛的词——
@@ -73,6 +80,18 @@ CTA = re.compile(
             "领取", "红包", "抽奖", "奖励", "金币", "签到", "立即", "下载", "详情", "查看",
             "去看看", "去逛逛", "逛逛", "优惠", "进入", "前往", "打开", "试用", "体验",
             "报名", "参与", "点击即可", "了解",
+        ]
+    ),
+    re.I,
+)
+
+# 非广告的"互动/关注引导"：这类弹窗的关闭叉往往没有文案特征，只靠"附近有关注/点赞"定位，
+# 布局一改就会点到头像/昵称/封面 → 跳作者主页、进直播间。选择器里出现这些词一律不要。
+NON_AD_GUIDE = re.compile(
+    "|".join(
+        [
+            "关注", "点赞", "收藏", "分享", "打赏", "月票", "推荐票", "加入书架", "加书架",
+            "投月票", "催更", "评论", "发帖", "追更",
         ]
     ),
     re.I,
@@ -116,7 +135,8 @@ RULE_KEYS = {
 GROUP_KEYS = RULE_KEYS | {"rules", "enable", "scopeKeys", "ignoreGlobalGroupMatch"}
 APP_KEYS = {"id", "name", "groups", "enable", "versionCode", "versionName"}
 
-report = {"dropped_group_other_category": 0, "dropped_rule_hard": 0, "dropped_rule_cta": 0,
+report = {"dropped_group_other_category": 0, "dropped_group_blocked": 0,
+          "dropped_rule_hard": 0, "dropped_rule_guide": 0, "dropped_rule_cta": 0,
           "dropped_rule_empty": 0, "dropped_app_empty": 0, "dropped_app_blocked": 0,
           "dropped_global_groups": 0, "dropped_unknown_action": 0,
           "kept_rules": 0, "kept_groups": 0, "kept_apps": 0}
@@ -151,6 +171,10 @@ def selector_text(rule):
     return " ".join(parts)
 
 
+# 节点 id / vid 里显式的关闭特征（vid="ivClose"、id="close_img" …）
+CLOSE_ID = re.compile(r'(?:vid|id|name)\s*=\s*"[^"]*(?:close|dismiss|cancel|shut|exit)[^"]*"', re.I)
+
+
 def target_expr(txt):
     """粗略取"点击目标节点"所在的片段：最后一个 @ 之后（没有 @ 就看整条）。"""
     i = txt.rfind("@")
@@ -179,6 +203,11 @@ def keep_rule(rule, check_cta=True):
         return False, "empty"
     if HARD_DANGER.search(txt):
         return False, "hard"
+    # 互动/关注引导：只有当点击目标本身没有关闭特征时才删。
+    # 反例（必须保留）：@[vid="ivClose"] +2 … >2 [text="追更至最新章节"]、
+    #                   @[text="关闭,按钮"] - … [text*="评论"]
+    if NON_AD_GUIDE.search(txt) and not (looks_like_close(txt) or CLOSE_ID.search(txt)):
+        return False, "guide"
     if check_cta and CTA.search(txt) and not (DISMISS.search(txt) or looks_like_close(txt)):
         return False, "cta"
     return True, None
@@ -217,6 +246,9 @@ def sanitize(sub, sub_id, sub_name, author, support_uri):
             if not isinstance(group, dict):
                 continue
             gname = group.get("name") or ""
+            if gname in BLOCK_GROUPS.get(app["id"], ()):
+                report["dropped_group_blocked"] += 1
+                continue
             if not any(gname.startswith(c) for c in KEEP_CATEGORIES):
                 report["dropped_group_other_category"] += 1
                 continue
@@ -226,6 +258,8 @@ def sanitize(sub, sub_id, sub_name, author, support_uri):
                 if not ok:
                     if why == "hard":
                         report["dropped_rule_hard"] += 1
+                    elif why == "guide":
+                        report["dropped_rule_guide"] += 1
                     elif why == "cta":
                         report["dropped_rule_cta"] += 1
                     elif why == "unknown_action":
